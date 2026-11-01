@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Local PTZ controller. Python standard library only."""
 import argparse
+import camera_http
 import ipaddress
 import json
 import secrets
+from network import ipad_urls
 import socket
 import struct
 import threading
@@ -14,6 +16,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / 'camera.json'
 PRESETS = ROOT / 'preset-names.json'
+PRESET_SETS = {'sunday': ('Sunday Service', 0), 'sonlight': ('Sonlight', 6)}
+LAYOUT = ROOT / 'preset-layout.json'
+DEFAULT_LAYOUT = {'sunday': list(range(6)), 'sonlight': list(range(6, 12))}
 
 
 def integer(value, low, high):
@@ -22,22 +27,30 @@ def integer(value, low, high):
     return value
 
 
-def command(data):
+def preset_memory(data, layout=None):
+    profile = data.get('profile', 'sunday')
+    if not isinstance(profile, str) or profile not in PRESET_SETS:
+        raise ValueError('Unknown preset set')
+    slots = (layout or DEFAULT_LAYOUT)[profile]
+    return slots[integer(data.get('preset'), 0, len(slots)-1)]
+
+
+def command(data, layout=None):
     action = data.get('action')
     if action == 'move':
         x = integer(data.get('x'), -1, 1)
         y = integer(data.get('y'), -1, 1)
-        speed = integer(data.get('speed'), 1, 7)
-        return bytes([0x81, 1, 6, 1, speed, speed,
+        speed = integer(data.get('speed'), 1, 24)
+        return bytes([0x81, 1, 6, 1, speed, min(speed, 23),
                       { -1: 1, 0: 3, 1: 2}[x], {-1: 1, 0: 3, 1: 2}[y], 0xff])
     if action == 'zoom':
         direction = integer(data.get('direction'), -1, 1)
-        speed = integer(data.get('speed'), 1, 7)
+        speed = integer(data.get('speed'), 0, 7)
         return bytes([0x81, 1, 4, 7, 0 if not direction else (0x20 if direction > 0 else 0x30) + speed, 0xff])
     if action == 'home':
         return bytes.fromhex('81 01 06 04 ff')
     if action in ('recall', 'save'):
-        preset = integer(data.get('preset'), 0, 15)
+        preset = preset_memory(data, layout)
         return bytes([0x81, 1, 4, 0x3f, 1 if action == 'save' else 2, preset, 0xff])
     raise ValueError('Unknown action')
 
@@ -62,9 +75,25 @@ class Controller:
         self.lock = threading.RLock()
         self.config = validate_config(json.loads(CONFIG.read_text())) if CONFIG.exists() else validate_config({})
         self.sequence = 0
+        self.preset_speed = 2
+        self.camera_login = None
+        self.command_generation = 0
+        self.last_action = None
+        self.cgi_lock = threading.Lock()
         self.connection_status = 'unverified'
         self.live = False
         self.preset_names = json.loads(PRESETS.read_text()) if PRESETS.exists() else {}
+        self.preset_layout = json.loads(LAYOUT.read_text()) if LAYOUT.exists() else {k:list(v) for k,v in DEFAULT_LAYOUT.items()}
+        if not isinstance(self.preset_layout, dict) or set(self.preset_layout) != set(DEFAULT_LAYOUT):
+            raise ValueError('Invalid preset-layout.json')
+        used = []
+        for profile, original in DEFAULT_LAYOUT.items():
+            slots = self.preset_layout[profile]
+            if not isinstance(slots, list) or slots[:6] != original or len(slots) > 10:
+                raise ValueError('Invalid preset-layout.json')
+            used.extend(integer(slot, 0, 15) for slot in slots)
+        if len(set(used)) != len(used):
+            raise ValueError('Preset sets must use distinct camera slots')
         self.moving = False
         self.stop_retry_until = 0
         self.motion_action = 'move'
@@ -78,6 +107,8 @@ class Controller:
             raise ValueError('Live control must be on or off')
         with self.lock:
             if not enabled:
+                self.command_generation += 1
+                self.last_action = "stop"
                 try:
                     if self.live:
                         self.stop()
@@ -170,11 +201,11 @@ class Controller:
         self.last_event = 'Camera accepted zoom step (fixed target, automatic stop)'
 
     def rename_preset(self, data):
-        preset = integer(data.get('preset'), 0, 5)
         name = data.get('name')
         if not isinstance(name, str) or len(name.strip()) > 40:
             raise ValueError('Use a preset name of up to 40 characters')
         with self.lock:
+            preset = preset_memory(data, self.preset_layout)
             names = dict(self.preset_names)
             names[str(preset)] = name.strip()
             temp = PRESETS.with_suffix('.tmp')
@@ -182,6 +213,23 @@ class Controller:
             temp.replace(PRESETS)
             self.preset_names = names
             self.last_event = 'Preset name saved'
+
+    def add_preset(self, data):
+        profile = data.get('profile')
+        if not isinstance(profile, str) or profile not in PRESET_SETS:
+            raise ValueError('Unknown preset set')
+        with self.lock:
+            used = {slot for slots in self.preset_layout.values() for slot in slots}
+            available = [slot for slot in range(16) if slot not in used]
+            if not available:
+                raise ValueError('All 16 camera slots are assigned; no more presets can be added')
+            layout = {k:list(v) for k,v in self.preset_layout.items()}
+            layout[profile].append(available[0])
+            temp = LAYOUT.with_suffix('.tmp')
+            temp.write_text(json.dumps(layout, indent=2))
+            temp.replace(LAYOUT)
+            self.preset_layout = layout
+            self.last_event = 'Preset added to %s — camera slot %s; position has not been saved' % (PRESET_SETS[profile][0], available[0]+1)
 
     def check_connection(self):
         """Request pan/tilt position; this inquiry does not move the camera."""
@@ -222,6 +270,7 @@ class Controller:
         return (zoom, pan) if self.motion_action == 'zoom' else (pan, zoom)
 
     def execute(self, data):
+        job = None
         with self.lock:
             if not self.live:
                 self.last_event = 'Live control OFF — camera commands blocked'
@@ -236,12 +285,28 @@ class Controller:
                 if len(self.client_orders) >= 256 and client not in self.client_orders:
                     raise ValueError('Too many browser sessions; restart the service')
                 self.client_orders[client] = order
-            if data.get('action') == 'stop':
+            if data.get('action') == 'recall' and 'preset_speed' in data:
+                # The requested transition speed travels with the recall too, so
+                # separate settings requests cannot race the actual command.
+                self.configure_preset_speed({'enabled': True, 'speed': data['preset_speed']})
+            self.command_generation += 1
+            self.last_action = data.get('action')
+            if data.get('action') == 'recall' and self.config['mode'] == 'visca-udp':
+                memory = preset_memory(data, self.preset_layout)
+                if not self.camera_login or self.camera_login[0] != self.config['host']:
+                    self.camera_login = (self.config['host'], '', '')
+                if self.config['mode'] != 'visca-udp':
+                    raise ValueError('Select the Sony camera before slow preset recall')
+                # Stop held motion, then cancel retries so they do not interrupt preset travel.
+                self.stop()
+                self.stop_retry_until = 0
+                job = (self.command_generation, self.config['host'], memory, self.preset_speed or 2, *self.camera_login[1:])
+            elif data.get('action') == 'stop':
                 self.stop()
             elif data.get('action') == 'zoom-step':
                 self.zoom_step(data.get('direction'))
             else:
-                payload = command(data)
+                payload = command(data, self.preset_layout)
                 # Discrete commands must not interrupt the browser heartbeat for held motion.
                 confirmed = False
                 self.send(payload)
@@ -251,6 +316,54 @@ class Controller:
                     self.moving = True
                     self.last_motion = time.monotonic()
                 self.last_event = ('Demo: ' if self.config['mode'] == 'demo' else 'Camera accepted: ' if confirmed else 'Sent: ') + data['action']
+
+        if job is not None:
+            generation, host, memory, speed, username, password = job
+            # HTTP may block, so leave the control lock free for immediate Stop/OFF.
+            with self.cgi_lock:
+                with self.lock:
+                    if not self.live or generation != self.command_generation:
+                        return
+                error = None
+                try:
+                    camera_http.recall(host, memory, speed, username, password)
+                except OSError as exc:
+                    error = exc
+                with self.lock:
+                    if generation != self.command_generation:
+                        if self.last_action == 'stop' and self.config['host'] == host:
+                            # A delayed HTTP recall must not outlive a newer Stop/OFF.
+                            # The camera can reject VISCA while CGI is executing; retry after it returns.
+                            self.stop()
+                        return
+                    self.last_event = 'Preset recall requested at speed %s; physical arrival unverified' % speed
+                    if error:
+                        self.last_event = str(error)
+                        raise error
+
+    def configure_preset_speed(self, data):
+        enabled = data.get('enabled')
+        if type(enabled) is not bool:
+            raise ValueError('Preset speed enabled must be true or false')
+        speed = integer(data.get('speed'), 1, 24)
+        with self.lock:
+            if enabled:
+                validate_config(dict(self.config, mode='visca-udp'))
+                if 'username' in data or 'password' in data:
+                    username, password = data.get('username'), data.get('password')
+                    if not isinstance(username, str) or not username.strip() or len(username) > 128 or not isinstance(password, str) or len(password) > 256:
+                        raise ValueError('Invalid camera web login')
+                    self.camera_login = (self.config['host'], username.strip(), password)
+                elif not self.camera_login or self.camera_login[0] != self.config['host']:
+                    # Reuse a login already supplied this session, otherwise try the
+                    # camera's unauthenticated CGI path. Never guess credentials.
+                    self.camera_login = (self.config['host'], '', '')
+                self.preset_speed = speed
+                self.last_event = 'Preset transition speed %s / 24 applied' % speed
+            else:
+                self.preset_speed = None
+                self.camera_login = None
+                self.last_event = 'Preset transitions use camera default speed'
 
     def check_timeout(self):
         with self.lock:
@@ -286,7 +399,7 @@ def make_handler(controller, token):
         def do_GET(self):
             if self.path == '/api/state':
                 with controller.lock:
-                    self.respond(200, dict(config=controller.config, event=controller.last_event, token=token, preset_names=controller.preset_names, connection_status=controller.connection_status, live=controller.live))
+                    self.respond(200, dict(config=controller.config, event=controller.last_event, token=token, ipad_urls=ipad_urls(self.server.server_port), preset_names=controller.preset_names, preset_layout=controller.preset_layout, connection_status=controller.connection_status, live=controller.live, preset_speed=controller.preset_speed, preset_recall_transport='http-speed'))
                 return
             paths = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
             if self.path not in paths:
@@ -324,14 +437,18 @@ def make_handler(controller, token):
                         controller.last_event = 'Settings saved — live control is OFF'
                 elif self.path == '/api/live':
                     controller.set_live(data.get('enabled'))
+                elif self.path == '/api/preset-speed':
+                    controller.configure_preset_speed(data)
                 elif self.path == '/api/preset-name':
                     controller.rename_preset(data)
+                elif self.path == '/api/preset-add':
+                    controller.add_preset(data)
                 elif self.path == '/api/command':
                     controller.execute(data)
                 else:
                     self.respond(404, {'error': 'Not found'})
                     return
-                self.respond(200, {'event': controller.last_event, 'connection_status': controller.connection_status, 'live': controller.live})
+                self.respond(200, {'event': controller.last_event, 'connection_status': controller.connection_status, 'live': controller.live, 'preset_layout': controller.preset_layout, 'preset_speed': controller.preset_speed})
             except (ValueError, TypeError, KeyError) as exc:
                 self.respond(400, {'error': str(exc)})
             except OSError as exc:
@@ -349,7 +466,7 @@ def main():
     threading.Thread(target=controller.watchdog, daemon=True).start()
     print('PTZ Local: http://localhost:%s' % args.port, flush=True)
     if args.host == '0.0.0.0':
-        print('iPad: http://<Mac Wi-Fi IP>:%s (same network). Trusted LAN only; no user authentication.' % args.port, flush=True)
+        print('iPad Safari: %s (same network)' % (', '.join(ipad_urls(args.port)) or 'No LAN address found; connect this Mac to Wi-Fi.'), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -5,5 +5,12 @@ camera.json
 camera.tmp
 preset-names.json
 preset-names.tmp
+preset-layout.json
+preset-layout.tmp
 *.log
 .venv/
+
+# Native iPad build and per-user Xcode state
+ipad/build/
+xcuserdata/
+*.xcuserstate

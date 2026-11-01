@@ -13,6 +13,42 @@ from server import Controller, command, make_handler, validate_config
 
 
 class Tests(unittest.TestCase):
+    def test_add_presets_preserves_slots_and_enforces_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('server.LAYOUT',Path(tmp)/'layout.json'), patch('server.PRESETS',Path(tmp)/'names.json'):
+            c=Controller()
+            with patch.object(c,'send') as send:
+                c.add_preset({'profile':'sunday'})
+                c.add_preset({'profile':'sonlight'})
+                send.assert_not_called()
+            self.assertEqual(c.preset_layout['sunday'],[0,1,2,3,4,5,12])
+            self.assertEqual(c.preset_layout['sonlight'],[6,7,8,9,10,11,13])
+            c.rename_preset({'profile':'sunday','preset':6,'name':'Choir'})
+            c.live=True
+            with patch.object(c,'send') as send:
+                c.execute({'action':'save','profile':'sunday','preset':6})
+                send.assert_called_once_with(bytes.fromhex('81 01 04 3f 01 0c ff'))
+            reloaded=Controller()
+            self.assertEqual(reloaded.preset_layout,c.preset_layout)
+            self.assertEqual(reloaded.preset_names['12'],'Choir')
+            c.add_preset({'profile':'sunday'})
+            c.add_preset({'profile':'sonlight'})
+            with self.assertRaisesRegex(ValueError,'All 16'): c.add_preset({'profile':'sunday'})
+            self.assertEqual(len({slot for slots in c.preset_layout.values() for slot in slots}),16)
+
+    def test_preset_sets_use_distinct_memory_and_names(self):
+        self.assertEqual(command({'action':'recall','preset':0,'profile':'sunday'}).hex(),'8101043f0200ff')
+        self.assertEqual(command({'action':'recall','preset':0,'profile':'sonlight'}).hex(),'8101043f0206ff')
+        self.assertEqual(command({'action':'save','preset':5,'profile':'sonlight'}).hex(),'8101043f010bff')
+        with self.assertRaises(ValueError): command({'action':'save','preset':6,'profile':'sonlight'})
+        with self.assertRaises(ValueError): command({'action':'save','preset':0,'profile':'unknown'})
+        with tempfile.TemporaryDirectory() as tmp, patch('server.PRESETS',Path(tmp)/'names.json'):
+            c=Controller()
+            with patch.object(c,'send') as send:
+                c.rename_preset({'preset':0,'name':'Pulpit'})
+                c.rename_preset({'preset':0,'name':'Stage','profile':'sonlight'})
+                send.assert_not_called()
+            self.assertEqual(Controller().preset_names,{'0':'Pulpit','6':'Stage'})
+
     def test_live_gate_and_transition(self):
         c = Controller()
         self.assertFalse(c.live)
@@ -143,6 +179,10 @@ class Tests(unittest.TestCase):
                 struct.pack('!HHI',0x100,5,1)+bytes.fromhex('81010604ff'),('192.168.1.100',52381))
 
     def test_wire_commands(self):
+        self.assertEqual(command(dict(action='move',x=1,y=1,speed=24)).hex(), '8101060118170202ff')
+        self.assertEqual(command(dict(action='zoom',direction=1,speed=0)).hex(), '8101040720ff')
+        with self.assertRaises(ValueError): command(dict(action='move',x=1,y=0,speed=25))
+        with self.assertRaises(ValueError): command(dict(action='zoom',direction=1,speed=8))
         self.assertEqual(command(dict(action='move',x=-1,y=-1,speed=3)).hex(), '8101060103030101ff')
         self.assertEqual(command(dict(action='home')).hex(), '81010604ff')
         self.assertEqual(command(dict(action='zoom',direction=1,speed=7)).hex(), '8101040727ff')

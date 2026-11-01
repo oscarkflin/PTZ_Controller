@@ -1,11 +1,16 @@
 const $ = id => document.getElementById(id);
 let presetNames = {};
+const presetSets={sunday:{name:'Sunday Service',offset:0},sonlight:{name:'Sonlight',offset:6}};
+let presetLayout={sunday:[0,1,2,3,4,5],sonlight:[6,7,8,9,10,11]};
+let activeSet='sunday';
+try {const saved=localStorage.getItem('ptz-preset-set'); if(presetSets[saved]) activeSet=saved;} catch(_) {}
 let liveEnabled=false;
 let commandQueue=Promise.resolve();
 const clientId=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
 let commandOrder=0;
 let token = '', held = null, timer = null, busy = false, ready = false;
 const speed = () => Number($('speed').value);
+const zoomSpeed = () => Number($('zoom-speed').value);
 const status = message => { $('status').textContent = message; };
 async function post(path, data) {
   if (!ready) return;
@@ -16,11 +21,18 @@ async function post(path, data) {
 }
 async function send(data) {
   if(!liveEnabled) {status('Live control is OFF — turn it on to control the camera'); return;}
+  if(data.action==='recall') {
+    if(!slowPresetSupported) {status('Reopen PTZ Local.app and refresh Safari to load slow HTTP presets.'); return;}
+    data={...data,preset_speed:Number($('preset-speed').value)};
+  }
   const message={...data,client:clientId,order:++commandOrder};
   // Stop bypasses queued motion; the server rejects any older delayed requests.
   const request=data.action==='stop'?post('/api/command',message):commandQueue.then(()=>post('/api/command',message));
   commandQueue=request.catch(()=>{});
-  try {return await request;}
+  try {
+    const result=await request;
+    return result;
+  }
   catch(error) {status(error.message); held=null; clearInterval(timer);}
 }
 
@@ -33,7 +45,8 @@ function stop() {
 }
 async function pulse() {
   if (busy || !held) return;
-  busy = true; await send({...held, speed:held.speed || speed()}); busy = false;
+  const selectedSpeed=held.action==='zoom'?zoomSpeed():Math.max(1,Math.round((held.distance ?? 1)*speed()));
+  busy = true; await send({...held, speed:selectedSpeed}); busy = false;
 }
 function start(data, button) {
   if (!ready || !liveEnabled || held) return;
@@ -66,6 +79,7 @@ document.querySelectorAll('[data-zoom]').forEach(button=>{
 document.addEventListener('pointerup',()=>{if(held?.action==='zoom') stop();},true);
 document.addEventListener('pointercancel',()=>{if(held?.action==='zoom') stop();},true);
 $('speed').oninput = () => { $('speed-value').value = speed(); };
+$('zoom-speed').oninput = () => { $('zoom-speed-value').value = zoomSpeed(); };
 $('stop').onclick = () => {joystickPointer=null; zoomPointer=null; heldKey=null; return stop();};
 const joystick = $('joystick');
 let joystickPointer = null;
@@ -81,7 +95,7 @@ function positionStick(event) {
     if(held) stop();
     return;
   }
-  const data = {action:'move',x:Math.abs(x)<.2?0:Math.sign(x),y:Math.abs(y)<.2?0:Math.sign(y),speed:Math.max(1,Math.round(Math.min(1,distance)*speed()))};
+  const data = {action:'move',x:Math.abs(x)<.2?0:Math.sign(x),y:Math.abs(y)<.2?0:Math.sign(y),distance:Math.min(1,distance)};
   if(held) held=data;
   else start(data);
 }
@@ -106,31 +120,53 @@ joystick.addEventListener('contextmenu',event=>event.preventDefault());
 window.addEventListener('pointerup',event=>{if(event.pointerId===joystickPointer) releaseStick(event);},true);
 window.addEventListener('pointercancel',event=>{if(event.pointerId===joystickPointer) releaseStick(event);},true);
 window.addEventListener('blur',()=>{if(joystickPointer!==null) releaseStick();});
-function presetLabel(i) {return presetNames[String(i)] || `Preset ${i+1}`;}
+function presetLabel(i) {return presetNames[String(presetLayout[activeSet][i])] || `Preset ${i+1}`;}
 function renderPresets() {
   $('presets').replaceChildren();
-  for(let i=0;i<6;i++) {
+  const profile=activeSet;
+  const set=presetSets[profile];
+  $('preset-set').value=profile;
+  const slots=presetLayout[profile];
+  const remaining=16-Object.values(presetLayout).reduce((n,list)=>n+list.length,0);
+  $('add-preset').disabled=!ready || remaining===0;
+  $('preset-capacity').textContent=remaining?`${remaining} more camera slots available across both sets`:'All 16 camera slots are assigned';
+  $('preset-set-hint').textContent=`${set.name} · camera slots ${slots.map(slot=>slot+1).join(', ')}`;
+  for(let i=0;i<slots.length;i++) {
     const card=document.createElement('div'); card.className='preset-card';
     const button=document.createElement('button'); button.className='preset-recall';
-    button.disabled=!liveEnabled; button.textContent=presetLabel(i); button.title=`Camera preset ${i+1}`;
+    button.disabled=!liveEnabled; button.textContent=presetLabel(i); button.title=`${set.name} · camera slot ${slots[i]+1}`;
     button.onclick=async()=>{
       const save=$('save-mode').checked;
-      if(save && !confirm(`Replace “${presetLabel(i)}” with the current camera position?`)) return;
-      $('save-mode').checked=false; if(held) await stop(); await send({action:save?'save':'recall',preset:i});
+      if(save && !confirm(`Save the current camera position to ${set.name} → “${presetLabel(i)}” (camera slot ${slots[i]+1})? This replaces that slot.`)) return;
+      $('save-mode').checked=false; if(held) await stop(); await send({action:save?'save':'recall',preset:i,profile});
     };
     const rename=document.createElement('button'); rename.className='preset-rename'; rename.textContent='Rename';
     rename.setAttribute('aria-label',`Rename preset ${i+1}`);
     rename.onclick=async()=>{
-      const name=prompt(`Name for preset ${i+1} (up to 40 characters):`,presetLabel(i));
+      const name=prompt(`Name for ${set.name} preset ${i+1} (up to 40 characters):`,presetLabel(i));
       if(name===null) return;
       try {
-        await post('/api/preset-name',{preset:i,name});
-        presetNames[String(i)]=name.trim(); renderPresets();
+        await post('/api/preset-name',{preset:i,name,profile});
+        presetNames[String(slots[i])]=name.trim(); renderPresets();
       } catch(error) {status(error.message);}
     };
     card.append(button,rename); $('presets').append(card);
   }
 }
+$('add-preset').onclick=async()=>{
+  if(!ready) return;
+  $('add-preset').disabled=true;
+  try {
+    const result=await post('/api/preset-add',{profile:activeSet});
+    presetLayout=result.preset_layout; renderPresets();
+  } catch(error) {status(error.message); renderPresets();}
+};
+$('preset-set').onchange=()=>{
+  activeSet=$('preset-set').value; $('save-mode').checked=false;
+  try {localStorage.setItem('ptz-preset-set',activeSet);} catch(_) {}
+  renderPresets();
+  status(`${presetSets[activeSet].name} selected — camera has not moved`);
+};
 renderPresets();
 const keys = {ArrowUp:{action:'move',x:0,y:-1},ArrowDown:{action:'move',x:0,y:1},ArrowLeft:{action:'move',x:-1,y:0},ArrowRight:{action:'move',x:1,y:0},'+':{action:'zoom',direction:1},'=':{action:'zoom',direction:1},'-':{action:'zoom',direction:-1}};
 let heldKey = null;
@@ -152,6 +188,7 @@ function showMode(config, connectionStatus, live) {
   $('badge').textContent=liveEnabled?'LIVE CONTROL ON':'LIVE CONTROL OFF';
   $('badge').dataset.state=liveEnabled?'responding':'unverified';
   $('connection-label').textContent=config.mode==='demo'?'Demo':config.host;
+  updateCameraAdmin(config);
   for(const name of ['mode','host','port']) $(name).disabled=liveEnabled;
   if(!liveEnabled) {held=null; clearInterval(timer); $('stick').style.transform='translate(0px,0px)';}
 }
@@ -178,6 +215,11 @@ async function refreshState() {
   const response=await fetch('/api/state');
   if(!response.ok) throw new Error('Cannot reach local service');
   const data=await response.json();
+  if(JSON.stringify(presetLayout)!==JSON.stringify(data.preset_layout || presetLayout) || JSON.stringify(presetNames)!==JSON.stringify(data.preset_names || {})) {
+    presetLayout=data.preset_layout || presetLayout; presetNames=data.preset_names || {}; renderPresets();
+  }
+  showPresetSpeed(data);
+  showIPadAddress(data);
   showMode(data.config,data.connection_status,data.live);
   return data;
 }
@@ -186,6 +228,72 @@ setInterval(()=>{if(ready && !$('live-toggle').disabled) refreshState().catch(()
 fetch('/api/state').then(response=>response.json()).then(data=>{
   token=data.token; ready=true;
   for(const name of ['mode','host','port']) $(name).value=data.config[name];
-  presetNames=data.preset_names || {}; renderPresets();
+  presetNames=data.preset_names || {}; presetLayout=data.preset_layout || presetLayout; renderPresets();
+  showPresetSpeed(data);
+  showIPadAddress(data);
   showMode(data.config,data.connection_status,data.live); status(data.event);
 }).catch(()=>status('Cannot reach the local service. Start PTZ Local and reload.'));
+
+function showIPadAddress(data) {
+  const target=$('ipad-address');
+  if(!target) return;
+  target.replaceChildren();
+  const urls=data.ipad_urls || [];
+  if(!urls.length) {target.textContent='No local network address found. Connect this Mac to Wi-Fi and reopen PTZ Local.'; return;}
+  for(const url of urls) {
+    const link=document.createElement('a'); link.href=url; link.textContent=url;
+    target.appendChild(link);
+  }
+}
+
+let cameraAdminURL = '';
+function updateCameraAdmin(config) {
+  const button=$('camera-admin');
+  if(!button) return;
+  const parts=String(config.host || '').split('.');
+  const valid=parts.length===4 && parts.every(part=>/^\d{1,3}$/.test(part) && Number(part)<=255);
+  cameraAdminURL=config.mode==='visca-udp' && valid ? 'http://'+config.host+'/' : '';
+  button.disabled=!cameraAdminURL;
+}
+$('camera-admin').onclick=async()=>{
+  if(!cameraAdminURL || !confirm('Turn Live control OFF and open the camera admin page? To reboot, sign in there and choose Setting → System → Initialize → Reboot.')) return;
+  // Open during the tap so iPad Safari does not block the new tab after awaiting.
+  const target=window.open('about:blank','_blank');
+  if(target) target.opener=null;
+  const url=cameraAdminURL;
+  const button=$('camera-admin'); button.disabled=true;
+  held=null; clearInterval(timer); $('stick').style.transform='translate(0px,0px)';
+  try {
+    await post('/api/live',{enabled:false});
+    await refreshState();
+    $('camera-admin-status').textContent='Live control is OFF. In the camera page, sign in and choose Setting → System → Initialize → Reboot. Re-enable Live after the camera returns.';
+    if(target) target.location.replace(url);
+    else {
+      const link=document.createElement('a'); link.href=url; link.target='_blank'; link.rel='noopener'; link.textContent='Open camera admin page';
+      $('camera-admin-status').appendChild(document.createTextNode(' Safari blocked the tab: '));
+      $('camera-admin-status').appendChild(link);
+    }
+  } catch(error) {
+    if(target) target.close();
+    $('camera-admin-status').textContent='Could not disable Live control: '+error.message;
+  } finally {button.disabled=!cameraAdminURL;}
+};
+
+let slowPresetSupported=false;
+let presetSpeedEditing=false;
+$('preset-speed').value=2;
+$('preset-speed-value').value=2;
+$('preset-speed').oninput=()=>{
+  presetSpeedEditing=true;
+  $('preset-speed-value').value=$('preset-speed').value;
+};
+$('preset-speed').onchange=()=>{
+  status('Preset transition speed '+$('preset-speed').value+' / 24 selected');
+};
+function showPresetSpeed(data) {
+  slowPresetSupported=data.preset_recall_transport==='http-speed';
+  if(!presetSpeedEditing && Number.isInteger(data.preset_speed)) {
+    $('preset-speed').value=data.preset_speed;
+    $('preset-speed-value').value=data.preset_speed;
+  }
+}

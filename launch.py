@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Start one local service and open its browser UI from Finder."""
 import fcntl
+from network import ipad_urls
 import json
 import os
 import signal
@@ -34,7 +35,12 @@ def main():
         if pidfile.exists() and (ROOT / 'server.py').stat().st_mtime > pidfile.stat().st_mtime:
             pid = int(pidfile.read_text())
             info = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True)
-            if info.returncode == 0 and str(ROOT / 'server.py') in info.stdout:
+            owns_controller = info.returncode == 0 and str(ROOT / 'server.py') in info.stdout
+            if not owns_controller and info.returncode == 0 and 'server.py' in info.stdout:
+                # The .command launcher starts a relative server.py path.
+                cwd_info = subprocess.run(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], capture_output=True, text=True)
+                owns_controller = ('n' + str(ROOT)) in cwd_info.stdout.splitlines()
+            if owns_controller:
                 os.kill(pid, signal.SIGINT)
                 deadline = time.monotonic() + 10
                 while running() and time.monotonic() < deadline:
@@ -58,6 +64,9 @@ def main():
             else:
                 process.terminate()
                 raise RuntimeError('The controller did not become ready. See ~/Library/Logs/PTZ Local/server.log.')
+    addresses = ipad_urls()
+    (STATE / 'iPad Safari Address.txt').write_text('Open in iPad Safari on the same network:\n' + '\n'.join(addresses) + '\nKeep this Mac awake and PTZ Local running.\n')
+    print('iPad Safari: ' + (', '.join(addresses) or 'Connect this Mac to Wi-Fi'))
     subprocess.run(['/usr/bin/open', URL], check=True)
 
 
