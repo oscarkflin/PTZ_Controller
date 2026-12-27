@@ -284,10 +284,14 @@ setInterval(()=>{if(ready && !$('live-toggle').disabled) refreshState().catch(()
 connectBridge();
 
 function showIPadAddress(data) {
+  const section=$('ipad-access');
   const target=$('ipad-address');
   if(!target) return;
-  target.replaceChildren();
   const urls=data.ipad_urls || [];
+  // Only show local LAN links when served directly from the Mac/local server.
+  const isLocalOrigin=!apiBase && /^(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname);
+  if(section) section.hidden=!isLocalOrigin || !urls.length;
+  target.replaceChildren();
   if(!urls.length) {target.textContent='No local network address found. Connect this Mac to Wi-Fi and reopen PTZ Local.'; return;}
   for(const url of urls) {
     const link=document.createElement('a'); link.href=url; link.textContent=url;
