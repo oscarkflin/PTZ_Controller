@@ -388,9 +388,24 @@ class Controller:
 
 def make_handler(controller, token):
     class Handler(BaseHTTPRequestHandler):
+        def add_cors_headers(self):
+            origin = self.headers.get('Origin')
+            if origin:
+                self.send_header('Access-Control-Allow-Origin', origin)
+                self.send_header('Vary', 'Origin')
+                self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+                self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-PTZ-Token')
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.add_cors_headers()
+            self.send_header('Access-Control-Max-Age', '86400')
+            self.end_headers()
+
         def respond(self, status, value):
             body = json.dumps(value).encode()
             self.send_response(status)
+            self.add_cors_headers()
             self.send_header('Content-Type', 'application/json')
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()

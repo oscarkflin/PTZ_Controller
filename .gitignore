@@ -7,6 +7,7 @@ preset-names.json
 preset-names.tmp
 preset-layout.json
 preset-layout.tmp
+*.local.json
 *.log
 .venv/
 

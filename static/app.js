@@ -9,12 +9,34 @@ let commandQueue=Promise.resolve();
 const clientId=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
 let commandOrder=0;
 let token = '', held = null, timer = null, busy = false, ready = false;
+function normalizeBridge(raw) {
+  const value=String(raw || '').trim().replace(/\/+$/,'');
+  if(!value) return '';
+  try {
+    const parsed=new URL(value);
+    if(parsed.protocol!=='http:' && parsed.protocol!=='https:') return '';
+    return parsed.origin + parsed.pathname.replace(/\/+$/,'');
+  } catch(_) {return '';}
+}
+let apiBase='';
+try {
+  const queryBridge=new URLSearchParams(location.search).get('bridge');
+  if(queryBridge!==null) {
+    apiBase=normalizeBridge(queryBridge);
+    if(apiBase) localStorage.setItem('ptz-bridge-url',apiBase);
+    else localStorage.removeItem('ptz-bridge-url');
+  } else {
+    apiBase=normalizeBridge(localStorage.getItem('ptz-bridge-url'));
+  }
+} catch(_) {}
+const apiUrl = path => apiBase + path;
+if($('bridge-url')) $('bridge-url').value=apiBase;
 const speed = () => Number($('speed').value);
 const zoomSpeed = () => Number($('zoom-speed').value);
 const status = message => { $('status').textContent = message; };
 async function post(path, data) {
   if (!ready) return;
-  const response = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json','X-PTZ-Token':token}, body:JSON.stringify(data)});
+  const response = await fetch(apiUrl(path), {method:'POST', headers:{'Content-Type':'application/json','X-PTZ-Token':token}, body:JSON.stringify(data)});
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || 'Request failed');
   status(result.event); return result;
@@ -178,7 +200,7 @@ document.addEventListener('keydown', event => {
 document.addEventListener('keyup', event => {if(event.key===heldKey) {heldKey=null; stop();}});
 window.addEventListener('blur', () => {if(held) stop();});
 document.addEventListener('visibilitychange', () => {if(document.hidden && held) stop();});
-window.addEventListener('pagehide', () => {if(ready && liveEnabled) fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-PTZ-Token':token},body:JSON.stringify({action:'stop',client:clientId,order:++commandOrder}),keepalive:true}).catch(()=>{});});
+window.addEventListener('pagehide', () => {if(ready && liveEnabled) fetch(apiUrl('/api/command'),{method:'POST',headers:{'Content-Type':'application/json','X-PTZ-Token':token},body:JSON.stringify({action:'stop',client:clientId,order:++commandOrder}),keepalive:true}).catch(()=>{});});
 function showMode(config, connectionStatus, live) {
   liveEnabled=Boolean(live);
   $('live-toggle').checked=liveEnabled;
@@ -212,9 +234,10 @@ $('live-toggle').onchange=async()=>{
   } finally {$('live-toggle').disabled=false;}
 };
 async function refreshState() {
-  const response=await fetch('/api/state');
-  if(!response.ok) throw new Error('Cannot reach local service');
+  const response=await fetch(apiUrl('/api/state'));
+  if(!response.ok) throw new Error('Cannot reach controller bridge');
   const data=await response.json();
+  token=data.token || token;
   if(JSON.stringify(presetLayout)!==JSON.stringify(data.preset_layout || presetLayout) || JSON.stringify(presetNames)!==JSON.stringify(data.preset_names || {})) {
     presetLayout=data.preset_layout || presetLayout; presetNames=data.preset_names || {}; renderPresets();
   }
@@ -223,16 +246,42 @@ async function refreshState() {
   showMode(data.config,data.connection_status,data.live);
   return data;
 }
+function connectBridge() {
+  ready=false; liveEnabled=false; held=null; clearInterval(timer);
+  $('badge').textContent='CONNECTING…';
+  return fetch(apiUrl('/api/state')).then(response=>{
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    return response.json();
+  }).then(data=>{
+    token=data.token; ready=true;
+    for(const name of ['mode','host','port']) $(name).value=data.config[name];
+    presetNames=data.preset_names || {}; presetLayout=data.preset_layout || presetLayout; renderPresets();
+    showPresetSpeed(data);
+    showIPadAddress(data);
+    showMode(data.config,data.connection_status,data.live); status(data.event);
+  }).catch(()=>{
+    ready=false; liveEnabled=false;
+    $('badge').textContent='NOT CONNECTED';
+    $('badge').dataset.state='unverified';
+    status(apiBase?'Cannot reach bridge server at '+apiBase+'. Check that PTZ Local and your tunnel are running.':'Enter your church bridge server URL in Connection and click Connect (or start PTZ Local on this device).');
+  });
+}
+if($('bridge-connect')) {
+  $('bridge-connect').onclick=()=>{
+    const raw=$('bridge-url').value.trim();
+    const normalized=normalizeBridge(raw);
+    if(raw && !normalized) {status('Enter a valid http:// or https:// bridge server URL'); return;}
+    apiBase=normalized;
+    try {
+      if(apiBase) localStorage.setItem('ptz-bridge-url',apiBase);
+      else localStorage.removeItem('ptz-bridge-url');
+    } catch(_) {}
+    connectBridge();
+  };
+}
 // Live control is shared by Mac and iPad. The server also rejects commands while off.
 setInterval(()=>{if(ready && !$('live-toggle').disabled) refreshState().catch(()=>{liveEnabled=false; held=null; clearInterval(timer); $('badge').textContent='SERVICE UNAVAILABLE';});},2000);
-fetch('/api/state').then(response=>response.json()).then(data=>{
-  token=data.token; ready=true;
-  for(const name of ['mode','host','port']) $(name).value=data.config[name];
-  presetNames=data.preset_names || {}; presetLayout=data.preset_layout || presetLayout; renderPresets();
-  showPresetSpeed(data);
-  showIPadAddress(data);
-  showMode(data.config,data.connection_status,data.live); status(data.event);
-}).catch(()=>status('Cannot reach the local service. Start PTZ Local and reload.'));
+connectBridge();
 
 function showIPadAddress(data) {
   const target=$('ipad-address');
